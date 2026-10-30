@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class _AnthropicBlockBase(BaseModel):
@@ -137,6 +137,43 @@ class MessagesRequest(BaseModel):
     mcp_servers: list[dict[str, Any]] | None = None
     extra_body: dict[str, Any] | None = None
     betas: list[str] | None = Field(default=None, exclude=True)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fold_tool_changes(cls, data: Any) -> Any:
+        """Fold Claude Code's in-message ``tool_addition``/``tool_removal`` blocks
+        (deferred tools) into ``tools`` so validation and providers accept them."""
+        if not isinstance(data, dict) or not isinstance(data.get("messages"), list):
+            return data
+        added: dict[str, dict[str, Any]] = {}
+        messages = []
+        for msg in data["messages"]:
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if not isinstance(content, list):
+                messages.append(msg)
+                continue
+            kept = []
+            for block in content:
+                btype = block.get("type") if isinstance(block, dict) else None
+                tool = block.get("tool") if btype in ("tool_addition", "tool_removal") else None
+                if btype == "tool_addition":
+                    definition = (tool or {}).get("definition") or {}
+                    if definition.get("name"):
+                        added[definition["name"]] = definition
+                elif btype == "tool_removal":
+                    added.pop((tool or {}).get("name"), None)
+                else:
+                    kept.append(block)
+            if len(kept) != len(content):
+                msg = {**msg, "content": kept or [{"type": "text", "text": "(tools updated)"}]}
+            messages.append(msg)
+        data = {**data, "messages": messages}
+        if added:
+            tools = list(data.get("tools") or [])
+            names = {t.get("name") for t in tools if isinstance(t, dict)}
+            tools += [d for n, d in added.items() if n not in names]
+            data["tools"] = tools
+        return data
 
     @field_validator("max_tokens", mode="before")
     @classmethod
